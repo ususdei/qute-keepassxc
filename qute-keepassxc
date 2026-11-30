@@ -18,9 +18,15 @@ import nacl.public
 BUFFER_SIZE = 1024 * 1024
 
 
-def parse_args():
+def parse_args(input_methods):
     parser = argparse.ArgumentParser(description="Full passwords from KeepassXC")
     parser.add_argument('url', nargs='?', default=os.environ.get('QUTE_URL'))
+
+    parser.add_argument('--input-method',
+                        choices=input_methods.keys(),
+                        help="How to input the credentials: "
+                            + " ".join([k + ": " + v.help for k,v in input_methods.items()]),
+                        default="auto")
     parser.add_argument('--totp', action='store_true',
                         help="Fill in current TOTP field instead of username/password")
     parser.add_argument('--socket', '-s', default='/run/user/{}/org.keepassxc.KeePassXC.BrowserServer'.format(os.getuid()),
@@ -230,7 +236,7 @@ def select_account(creds):
         return None
 
 
-def make_js_code(username, password):
+def make_js_auto_code(username, password):
     return ' '.join("""
         function isVisible(elem) {
             var style = elem.ownerDocument.defaultView.getComputedStyle(elem, null);
@@ -296,19 +302,62 @@ def make_js_code(username, password):
     """.splitlines()) % (json.dumps(username), json.dumps(password))
 
 
-def make_js_totp_code(totp):
+def make_js_active_code(string):
     return ' '.join("""
         (function () {
             var input = document.activeElement;
             if (!input || input.tagName !== "INPUT") {
-                alert("No TOTP input field selected");
+                alert("No input field selected");
                 return;
             }
             input.value = %s;
             input.dispatchEvent(new Event('input', { 'bubbles': true }));
             input.dispatchEvent(new Event('change', { 'bubbles': true }));
         })();
-    """.splitlines()) % (json.dumps(totp),)
+    """.splitlines()) % (json.dumps(string),)
+
+def qute_type(string):
+    for c in string:
+        if c == "'":
+            qute("fake-key \\'")
+        else:
+            qute("fake-key '" + c + "'")
+
+def qute_type_name_pw_js(name, pw):
+    qute('jseval -q ' + make_js_active_code(name))
+    qute('fake-key <tab>')
+    qute('jseval -q ' + make_js_active_code(pw))
+
+
+def qute_type_name_pw(name, pw):
+    qute_type(name)
+    qute('fake-key <tab>')
+    qute_type(pw)
+
+
+class InputMethod:
+    def __init__(self, help, fill_pw, fill_totp):
+        self.help = help
+        self.fill_pw = fill_pw
+        self.fill_totp = fill_totp
+
+input_methods = {
+        "auto": InputMethod(
+            "autodetect login fields using javascript.",
+            lambda name,pw: qute('jseval -q ' + make_js_auto_code(name, pw)),
+            lambda totp: qute('jseval -q ' + make_js_active_code(totp))
+        ),
+        "active": InputMethod(
+            "write to active element using javascript",
+            qute_type_name_pw_js,
+            lambda totp: qute('jseval -q ' + make_js_active_code(totp))
+        ),
+        "fake-key": InputMethod(
+            "type using qutebrowser's :fake-key",
+            qute_type_name_pw,
+            lambda totp: qute_type(totp)
+        ),
+}
 
 
 def main():
@@ -316,8 +365,10 @@ def main():
         print(f"No QUTE_FIFO found - {sys.argv[0]} must be run as a qutebrowser userscript")
         sys.exit(-1)
 
+
     try:
-        args = parse_args()
+        args = parse_args(input_methods)
+        input_method = input_methods[args.input_method]
         assert args.url, "Missing URL"
         kp = connect_to_keepassxc(args)
         if not kp:
@@ -336,11 +387,11 @@ def main():
             if not totp:
                 error('No TOTP key found')
                 return
-            qute('jseval -q ' + make_js_totp_code(totp))
+            input_method.fill_totp(totp)
         else:
             name, pw = cred['login'], cred['password']
             if name and pw:
-                qute('jseval -q ' + make_js_code(name, pw))
+                input_method.fill_pw(name, pw)
     except Exception as e:
         error(str(e))
 
